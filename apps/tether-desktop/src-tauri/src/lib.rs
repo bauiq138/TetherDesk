@@ -1154,6 +1154,9 @@ struct AppSettings {
     autostart: bool,
     #[serde(default = "default_theme")]
     theme: String,
+    /// Saved network to auto-connect on app launch (`None` = feature disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_connect_profile: Option<String>,
     version: String,
     releases_url: String,
 }
@@ -1204,6 +1207,7 @@ impl Default for AppSettings {
             auto_update: true,
             autostart: false,
             theme: default_theme(),
+            auto_connect_profile: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             releases_url: GITHUB_RELEASES_URL.to_string(),
         }
@@ -1456,6 +1460,71 @@ fn update_settings(req: UpdateSettingsReq) -> Result<AppSettings, String> {
     }
     save_app_settings(&cur)?;
     Ok(cur)
+}
+
+/// Enables/disables "auto-connect on launch": `Some(network_name)` selects the
+/// saved network to connect automatically when TetherDesk opens; `None` disables.
+#[tauri::command]
+fn set_auto_connect(network_name: Option<String>) -> Result<AppSettings, String> {
+    let mut cur = load_app_settings();
+    let trimmed = network_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(name) = trimmed {
+        // Validate the target against saved profiles (match network_name or display_name).
+        let cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
+        let matched = cfg.all_profiles().iter().any(|p| {
+            p.network_name == name
+                || p.display_name
+                    .as_deref()
+                    .map(|d| d.eq_ignore_ascii_case(name))
+                    .unwrap_or(false)
+        });
+        if !matched {
+            return Err(format!("saved network `{name}` not found"));
+        }
+        cur.auto_connect_profile = Some(name.to_string());
+    } else {
+        cur.auto_connect_profile = None;
+    }
+    save_app_settings(&cur)?;
+    Ok(cur)
+}
+
+/// Applies the "auto-connect on launch" setting: if a target saved network is
+/// configured and the isolated mesh daemon is NOT already running, switches to
+/// that profile and starts the daemon (mirrors the manual profile switch flow,
+/// including port-forward restore). Never interrupts a running daemon.
+async fn startup_auto_connect() -> Result<(), String> {
+    let settings = load_app_settings();
+    let Some(raw_name) = settings.auto_connect_profile else {
+        return Ok(());
+    };
+    let name = raw_name.trim().to_string();
+    if name.is_empty() {
+        return Ok(());
+    }
+
+    let mut cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
+    let target = cfg.switch_profile(&name).map_err(|e| e.to_string())?;
+
+    // Leave an already-running daemon untouched (e.g. tray-resident or CLI-started).
+    let status = easytier::query_node_status_async(&cfg).await;
+    if status.running {
+        return Ok(());
+    }
+
+    cfg.save().map_err(|e| e.to_string())?;
+    let pid = easytier::start_mesh_daemon(&cfg, target.no_tun)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = easytier::restore_saved_forwards(&cfg).await;
+    eprintln!(
+        "Startup auto-connect: joined saved network `{}` (PID {pid})",
+        target.network_name
+    );
+    Ok(())
 }
 
 fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
@@ -2178,6 +2247,15 @@ pub fn run() {
             }
 
             show_main_window(app.handle());
+
+            // Auto-connect to the user-selected saved network on launch.
+            // No-op when disabled, when the profile is missing, or when the mesh
+            // daemon is already running (e.g. tray-resident session).
+            tauri::async_runtime::spawn(async {
+                if let Err(err) = startup_auto_connect().await {
+                    eprintln!("Warning: startup auto-connect skipped ({err})");
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2221,6 +2299,7 @@ pub fn run() {
             refresh_peers,
             get_settings,
             update_settings,
+            set_auto_connect,
             check_for_updates,
             perform_update,
             open_external_url,

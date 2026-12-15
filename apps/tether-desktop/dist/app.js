@@ -141,6 +141,9 @@ const I18N = {
     "settings.langDesc": "切换中文或英文显示",
     "settings.autostartTitle": "开机自启动",
     "settings.autostartDesc": "登录系统时自动启动 TetherDesk",
+    "settings.autoConnectTitle": "启动时自动连接网络",
+    "settings.autoConnectDesc": "打开 TetherDesk 后自动连接所选的已保存网络；若守护进程已在运行则不干预",
+    "settings.autoConnectEmpty": "暂无已保存网络",
     "settings.autoUpdateTitle": "自动检查更新",
     "settings.autoUpdateDesc": "启动时自动检测 GitHub Releases 新版本",
     "settings.versionTitle": "版本与更新",
@@ -173,6 +176,9 @@ const I18N = {
     "toast.assistEnded": "协助已结束并清理",
     "toast.autostartOn": "已开启开机自启动",
     "toast.autostartOff": "已关闭开机自启动",
+    "toast.autoConnectOn": "已开启启动自动连接",
+    "toast.autoConnectOff": "已关闭启动自动连接",
+    "toast.autoConnectNeedNet": "请先创建或保存一个网络",
     "toast.saved": "设置已保存",
     "toast.openingRd": "正在打开 RustDesk…",
     "toast.openingSsh": "正在打开终端…",
@@ -314,6 +320,9 @@ const I18N = {
     "settings.langDesc": "Switch between Chinese and English",
     "settings.autostartTitle": "Launch at Login",
     "settings.autostartDesc": "Start TetherDesk automatically when you sign in",
+    "settings.autoConnectTitle": "Auto-Connect on Launch",
+    "settings.autoConnectDesc": "Connect to the selected saved network when TetherDesk opens; skipped if the mesh daemon is already running",
+    "settings.autoConnectEmpty": "No saved networks yet",
     "settings.autoUpdateTitle": "Auto-Check Updates",
     "settings.autoUpdateDesc": "Check GitHub Releases automatically on startup",
     "settings.versionTitle": "Version & Updates",
@@ -346,6 +355,9 @@ const I18N = {
     "toast.assistEnded": "Assist session ended cleanly",
     "toast.autostartOn": "Launch at login enabled",
     "toast.autostartOff": "Launch at login disabled",
+    "toast.autoConnectOn": "Auto-connect on launch enabled",
+    "toast.autoConnectOff": "Auto-connect on launch disabled",
+    "toast.autoConnectNeedNet": "Create or save a network first",
     "toast.saved": "Settings saved",
     "toast.openingRd": "Opening RustDesk…",
     "toast.openingSsh": "Opening Terminal…",
@@ -364,6 +376,7 @@ function detectBrowserLanguage() {
 let currentLang = detectBrowserLanguage();
 let currentTheme = "obsidian-mist";
 let currentSettings = null;
+let autoConnectSelection = "";
 let latestOverview = null;
 let latestUpdateInfo = null;
 let currentInvite = { token: "", command: "", pin: null };
@@ -625,6 +638,36 @@ function renderProfilesBar(profiles) {
   setInnerHtmlIfChanged(bar, html);
 }
 
+// Keeps the "auto-connect on launch" settings dropdown in sync with saved
+// networks coming from the overview payload (rebuilt only when they change).
+function syncAutoConnectOptions(profiles) {
+  const select = document.getElementById("auto-connect-network-select");
+  if (!select) return;
+  const list = profiles || [];
+  const names = list.map((p) => p.network_name);
+  const signature = `${currentLang}\n${names.join("\n")}`;
+  if (select.dataset.sig === signature) return;
+  select.dataset.sig = signature;
+  const prev = autoConnectSelection || select.value;
+  select.innerHTML = "";
+  if (names.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = t("settings.autoConnectEmpty");
+    select.appendChild(opt);
+    select.disabled = true;
+    return;
+  }
+  select.disabled = false;
+  for (const p of list) {
+    const opt = document.createElement("option");
+    opt.value = p.network_name;
+    opt.textContent = p.display_name ? `${p.display_name} (${p.network_name})` : p.network_name;
+    select.appendChild(opt);
+  }
+  select.value = names.includes(prev) ? prev : names[0];
+}
+
 function renderTunnelsPanel(data, remotes) {
   const sel = document.getElementById("tunnel-device-select");
   const listEl = document.getElementById("tunnels-list");
@@ -676,6 +719,7 @@ function renderOverview(data) {
     : t("status.offline");
 
   renderProfilesBar(data.profiles || []);
+  syncAutoConnectOptions(data.profiles || []);
 
   // Keep Private Peers editor synced when user isn't actively typing in it
   const customPeersEl = document.getElementById("custom-peers-input");
@@ -1508,6 +1552,15 @@ async function loadSettings() {
     }
     document.getElementById("toggle-autostart").checked = Boolean(s.autostart);
     document.getElementById("toggle-autoupdate").checked = Boolean(s.auto_update);
+    const autoConnectToggle = document.getElementById("toggle-auto-connect");
+    if (autoConnectToggle) {
+      autoConnectToggle.checked = Boolean(s.auto_connect_profile);
+    }
+    autoConnectSelection = s.auto_connect_profile || "";
+    const autoConnectSelect = document.getElementById("auto-connect-network-select");
+    if (autoConnectSelect && autoConnectSelection && autoConnectSelect.options.length > 0) {
+      autoConnectSelect.value = autoConnectSelection;
+    }
     document.getElementById("sidebar-version").textContent = `v${s.version}`;
     document.getElementById("settings-version-chip").textContent = `v${s.version}`;
     applyI18n();
@@ -1559,6 +1612,43 @@ document.getElementById("toggle-autoupdate").addEventListener("change", async (e
     showToast(t("toast.saved"));
   } catch (err) {
     e.target.checked = !checked;
+    showToast(String(err), true);
+  }
+});
+
+document.getElementById("toggle-auto-connect").addEventListener("change", async (e) => {
+  const checked = e.target.checked;
+  const select = document.getElementById("auto-connect-network-select");
+  const name = select ? select.value : "";
+  if (checked && !name) {
+    e.target.checked = false;
+    showToast(t("toast.autoConnectNeedNet"), true);
+    return;
+  }
+  try {
+    currentSettings = await invoke("set_auto_connect", {
+      networkName: checked ? name : null,
+    });
+    autoConnectSelection = (currentSettings && currentSettings.auto_connect_profile) || "";
+    showToast(checked ? t("toast.autoConnectOn") : t("toast.autoConnectOff"));
+  } catch (err) {
+    e.target.checked = !checked;
+    showToast(String(err), true);
+  }
+});
+
+document.getElementById("auto-connect-network-select").addEventListener("change", async (e) => {
+  const toggle = document.getElementById("toggle-auto-connect");
+  // Only persist the target while the feature is enabled.
+  if (!toggle || !toggle.checked) return;
+  const name = e.target.value;
+  try {
+    currentSettings = await invoke("set_auto_connect", {
+      networkName: name || null,
+    });
+    autoConnectSelection = (currentSettings && currentSettings.auto_connect_profile) || "";
+    showToast(t("toast.saved"));
+  } catch (err) {
     showToast(String(err), true);
   }
 });

@@ -1738,6 +1738,12 @@ body.platform-macos.mac-showcase .mac-glass-dock {
   outline: none;
 }
 
+.auto-connect-select {
+  width: auto;
+  min-width: 170px;
+  max-width: 260px;
+}
+
 .tunnel-presets {
   display: flex;
   align-items: center;
