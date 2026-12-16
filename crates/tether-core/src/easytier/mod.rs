@@ -1572,7 +1572,7 @@ fn run_elevated_script(script_path: &Path) -> Result<()> {
         "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-File',{}",
         ps_quote(&path_with_dq)
     );
-    let status = StdCommand::new("powershell")
+    let status = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
         .status()
         .map_err(|e| TetherError::EasyTier(format!("failed to launch elevated PowerShell: {e}")))?;
@@ -1752,7 +1752,7 @@ pub async fn uninstall_mesh_service(cfg: &TetherConfig) -> Result<MeshServiceSta
 pub fn mesh_service_status(cfg: &TetherConfig) -> Result<MeshServiceStatus> {
     let bins = find_binaries(cfg)
         .ok_or_else(|| TetherError::EasyTier("easytier-cli not found; run `tether init` first".into()))?;
-    mesh_service_status_inner(&bins.cli, "")
+    Ok(mesh_service_status_inner(&bins.cli, ""))
 }
 
 #[cfg(windows)]
