@@ -1508,6 +1508,311 @@ pub fn pick_free_local_port(preferred: u16) -> u16 {
         .unwrap_or(preferred.saturating_add(1))
 }
 
+// ---------------------------------------------------------------------------
+// Isolated Windows system service ("background mesh") management.
+//
+// Uses the official `easytier-cli service` subcommand (available in the
+// bundled EasyTier 2.6.4) with a custom service name so it never collides with
+// a production EasyTier installation. EasyTier's service manager runs
+// easytier-core as SYSTEM with delayed auto-start, so the mesh is available
+// before any user logs in (unattended background networking).
+// ---------------------------------------------------------------------------
+
+/// Isolated service name — deliberately different from production EasyTier
+/// (`easytier`, `com.easytier.core`) to honour the isolation guard.
+pub const TETHER_SERVICE_NAME: &str = "com.tetherdesk.core";
+pub const TETHER_SERVICE_DISPLAY: &str = "TetherDesk Background Mesh";
+
+/// Runs `easytier-cli service <sub> --name com.tetherdesk.core ...` directly.
+/// Requires administrator privileges; callers should go through the elevated
+/// wrappers below when running from the (non-elevated) desktop app.
+#[cfg(windows)]
+fn run_service_cli_direct(cli: &Path, args: &[String]) -> Result<String> {
+    let out = hidden_cmd(cli)
+        .args(args)
+        .output()
+        .map_err(|e| TetherError::EasyTier(format!("failed to run easytier-cli service: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        return Err(TetherError::EasyTier(format!(
+            "easytier-cli service failed: {} {}",
+            stdout, stderr
+        )));
+    }
+    Ok(if stderr.is_empty() { stdout } else { format!("{stdout} {stderr}").trim().to_string() })
+}
+
+/// Windows-only check: is the current process running elevated (admin)?
+#[cfg(windows)]
+fn is_running_as_admin() -> bool {
+    let out = hidden_cmd("net").args(["session"]).output();
+    // `net session` succeeds only in an elevated shell.
+    matches!(out, Ok(o) if o.status.success())
+}
+
+/// PowerShell literal-quote helper: wraps a path in single quotes and doubles
+/// any embedded single quote, safe inside a `-Command` / script string.
+#[cfg(windows)]
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Executes a PowerShell script file elevated via UAC and waits for it to
+/// finish. `-Wait` keeps the elevated window until the script completes so we
+/// can report success deterministically. Taking a file path (instead of inline
+/// command text) avoids fragile quoting through `Start-Process -ArgumentList`.
+#[cfg(windows)]
+fn run_elevated_script(script_path: &Path) -> Result<()> {
+    // -ArgumentList is a PowerShell array; wrap the (possibly space-containing)
+    // script path in double quotes as one element, then single-quote that
+    // element for the outer -Command string.
+    let path_with_dq = format!("\"{}\"", script_path.to_string_lossy());
+    let ps_cmd = format!(
+        "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-File',{}",
+        ps_quote(&path_with_dq)
+    );
+    let status = StdCommand::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .status()
+        .map_err(|e| TetherError::EasyTier(format!("failed to launch elevated PowerShell: {e}")))?;
+    if !status.success() {
+        return Err(TetherError::EasyTier(
+            "elevation was cancelled or failed (administrator rights are required to install the system service)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Status of the isolated background mesh service.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshServiceStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub detail: String,
+}
+
+/// Installs (or updates) and starts the isolated background mesh service.
+///
+/// Writes the active network config, then registers `com.tetherdesk.core` via
+/// `easytier-cli service install` with the isolated easytier.toml and RPC
+/// portal. If the desktop app is not elevated, the privileged CLI call is
+/// relaunched through a UAC prompt.
+#[cfg(windows)]
+pub async fn install_mesh_service(cfg: &TetherConfig, network_name: &str) -> Result<MeshServiceStatus> {
+    let mut cfg = cfg.clone();
+    cfg.switch_profile(network_name)?;
+    cfg.save()?;
+
+    // Render + persist the isolated easytier.toml the service will load.
+    let et_toml = cfg.render_easytier_toml()?;
+    let et_path = cfg.easytier_config_path();
+    crate::config::atomic_write_private(&et_path, et_toml.as_bytes())?;
+
+    // Ensure binaries are present before we reference their absolute paths.
+    let bins = ensure_binaries(&cfg).await?;
+    let cli = canonicalize_or_self(&bins.cli)?;
+    let core = canonicalize_or_self(&bins.core)?;
+
+    // Stop any user-mode daemon so the service owns the TUN/RPC endpoints.
+    let _ = stop_mesh_daemon(&cfg);
+
+    let rpc = cfg.rpc_portal();
+    // Raw argv passed straight to easytier-cli (no shell quoting here).
+    let install_args: Vec<String> = vec![
+        "service".into(),
+        "--name".into(),
+        TETHER_SERVICE_NAME.into(),
+        "install".into(),
+        "--display-name".into(),
+        TETHER_SERVICE_DISPLAY.into(),
+        "--description".into(),
+        "TetherDesk isolated encrypted P2P mesh (background)".into(),
+        "--service-work-dir".into(),
+        core.parent().unwrap_or(Path::new("C:\\")).to_string_lossy().into_owned(),
+        "--core-path".into(),
+        core.to_string_lossy().into_owned(),
+        "--core-args".into(),
+        "-c".into(),
+        et_path.to_string_lossy().into_owned(),
+        "--rpc-portal".into(),
+        rpc.clone(),
+    ];
+    let start_args: Vec<String> = vec![
+        "service".into(), "--name".into(), TETHER_SERVICE_NAME.into(), "start".into(),
+    ];
+
+    if is_running_as_admin() {
+        run_service_cli_direct(&cli, &install_args)?;
+        let start_out = run_service_cli_direct(&cli, &start_args)?;
+        return Ok(mesh_service_status_inner(&cli, &start_out));
+    }
+
+    // Elevate: build one PowerShell script that runs install + start and
+    // writes the outcome to a result file we poll below. Quote each argv token.
+    let result_path = cfg.run_dir().join("service_install.result");
+    let _ = fs::remove_file(&result_path);
+    let script_path = cfg.run_dir().join("install_background_service.ps1");
+    fs::create_dir_all(cfg.run_dir())?;
+    let cli_s = ps_quote(&cli.to_string_lossy());
+    let install_line = format!("{cli_s} {}", ps_args(&install_args));
+    let start_line = format!("{cli_s} {}", ps_args(&start_args));
+    let script = format!(
+        "$ErrorActionPreference='Stop'\n\
+         try {{\n\
+           & {install_line} | Out-Null\n\
+           & {start_line} | Out-Null\n\
+           $msg = 'OK'\n\
+         }} catch {{ $msg = 'ERR: ' + $_.Exception.Message }}\n\
+         Set-Content -Path {result} -Value $msg\n",
+        install_line = install_line,
+        start_line = start_line,
+        result = ps_quote(&result_path.to_string_lossy()),
+    );
+    fs::write(&script_path, script)?;
+
+    run_elevated_script(&script_path)?;
+
+    // Wait up to ~30s for the elevated script to write its result file.
+    let mut outcome: Option<String> = None;
+    for _ in 0..60 {
+        if let Ok(s) = fs::read_to_string(&result_path) {
+            outcome = Some(s.trim().to_string());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    match outcome {
+        Some(s) if s == "OK" => Ok(mesh_service_status_inner(&cli, "installed and started")),
+        Some(s) => Err(TetherError::EasyTier(format!("background service setup failed: {s}"))),
+        None => Err(TetherError::EasyTier(
+            "timed out waiting for elevated service installation; check TetherDesk logs".into(),
+        )),
+    }
+}
+
+/// Stops and uninstalls the isolated background mesh service (elevated).
+#[cfg(windows)]
+pub async fn uninstall_mesh_service(cfg: &TetherConfig) -> Result<MeshServiceStatus> {
+    let bins = ensure_binaries(cfg).await?;
+    let cli = canonicalize_or_self(&bins.cli)?;
+
+    let stop_args: Vec<String> = vec![
+        "service".into(), "--name".into(), TETHER_SERVICE_NAME.into(), "stop".into(),
+    ];
+    let uninstall_args: Vec<String> = vec![
+        "service".into(), "--name".into(), TETHER_SERVICE_NAME.into(), "uninstall".into(),
+    ];
+
+    if is_running_as_admin() {
+        let _ = run_service_cli_direct(&cli, &stop_args);
+        let out = run_service_cli_direct(&cli, &uninstall_args)?;
+        return Ok(mesh_service_status_inner(&cli, &out));
+    }
+
+    let result_path = cfg.run_dir().join("service_uninstall.result");
+    let _ = fs::remove_file(&result_path);
+    let script_path = cfg.run_dir().join("uninstall_background_service.ps1");
+    fs::create_dir_all(cfg.run_dir())?;
+    let cli_s = ps_quote(&cli.to_string_lossy());
+    let stop_line = format!("{cli_s} {}", ps_args(&stop_args));
+    let uninstall_line = format!("{cli_s} {}", ps_args(&uninstall_args));
+    let script = format!(
+        "$ErrorActionPreference='Stop'\n\
+         try {{\n\
+           & {stop_line} | Out-Null\n\
+           & {uninstall_line} | Out-Null\n\
+           $msg='OK'\n\
+         }} catch {{ $msg='ERR: ' + $_.Exception.Message }}\n\
+         Set-Content -Path {result} -Value $msg\n",
+        stop_line = stop_line,
+        uninstall_line = uninstall_line,
+        result = ps_quote(&result_path.to_string_lossy()),
+    );
+    fs::write(&script_path, script)?;
+    run_elevated_script(&script_path)?;
+
+    let mut outcome: Option<String> = None;
+    for _ in 0..60 {
+        if let Ok(s) = fs::read_to_string(&result_path) {
+            outcome = Some(s.trim().to_string());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    match outcome {
+        Some(s) if s == "OK" => Ok(mesh_service_status_inner(&cli, "uninstalled")),
+        Some(s) => Err(TetherError::EasyTier(format!("background service uninstall failed: {s}"))),
+        None => Err(TetherError::EasyTier("timed out waiting for elevated service uninstall".into())),
+    }
+}
+
+/// Queries whether the isolated background mesh service is installed/running.
+#[cfg(windows)]
+pub fn mesh_service_status(cfg: &TetherConfig) -> Result<MeshServiceStatus> {
+    let bins = find_binaries(cfg)
+        .ok_or_else(|| TetherError::EasyTier("easytier-cli not found; run `tether init` first".into()))?;
+    mesh_service_status_inner(&bins.cli, "")
+}
+
+#[cfg(windows)]
+fn mesh_service_status_inner(cli: &Path, detail: &str) -> MeshServiceStatus {
+    let out = hidden_cmd(cli)
+        .arg("service")
+        .arg("--name")
+        .arg(TETHER_SERVICE_NAME)
+        .arg("status")
+        .output();
+    let text = match out {
+        Ok(o) => {
+            let s = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            s.trim().to_string()
+        }
+        Err(e) => e.to_string(),
+    };
+    let lower = text.to_ascii_lowercase();
+    let installed = !lower.contains("not installed") && !lower.contains("does not exist");
+    let running = lower.contains("running");
+    MeshServiceStatus {
+        installed,
+        running,
+        detail: if detail.is_empty() { text } else { detail.to_string() },
+    }
+}
+
+/// Non-Windows stub: background system service is a Windows-only feature.
+#[cfg(not(windows))]
+pub async fn install_mesh_service(_cfg: &TetherConfig, _network_name: &str) -> Result<MeshServiceStatus> {
+    Err(TetherError::EasyTier("background system service is only supported on Windows".into()))
+}
+#[cfg(not(windows))]
+pub async fn uninstall_mesh_service(_cfg: &TetherConfig) -> Result<MeshServiceStatus> {
+    Err(TetherError::EasyTier("background system service is only supported on Windows".into()))
+}
+#[cfg(not(windows))]
+pub fn mesh_service_status(_cfg: &TetherConfig) -> Result<MeshServiceStatus> {
+    Err(TetherError::EasyTier("background system service is only supported on Windows".into()))
+}
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshServiceStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub detail: String,
+}
+
+#[cfg(windows)]
+fn canonicalize_or_self(p: &Path) -> Result<PathBuf> {
+    Ok(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+}
+
+/// Joins an argv vector into a PowerShell command tail with each token
+/// single-quoted. Used only when building the elevated helper script text.
+#[cfg(windows)]
+fn ps_args(args: &[String]) -> String {
+    args.iter().map(|a| ps_quote(a)).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -143,6 +143,13 @@ const I18N = {
     "settings.autostartDesc": "登录系统时自动启动 TetherDesk",
     "settings.autoConnectTitle": "启动时自动连接网络",
     "settings.autoConnectDesc": "打开 TetherDesk 后自动连接所选的已保存网络；若守护进程已在运行则不干预",
+    "settings.bgServiceTitle": "开机后台组网（无需登录）",
+    "settings.bgServiceDesc": "将组网注册为系统服务：开机后无需登录即可自动连接上方所选网络（需管理员授权 UAC）",
+    "settings.bgServiceOn": "后台服务运行中",
+    "settings.bgServiceOff": "未开启",
+    "settings.bgServiceEnabling": "安装中…",
+    "toast.bgServiceOn": "已开启开机后台组网",
+    "toast.bgServiceOff": "已关闭开机后台组网",
     "settings.autoConnectEmpty": "暂无已保存网络",
     "settings.autoUpdateTitle": "自动检查更新",
     "settings.autoUpdateDesc": "启动时自动检测 GitHub Releases 新版本",
@@ -322,6 +329,13 @@ const I18N = {
     "settings.autostartDesc": "Start TetherDesk automatically when you sign in",
     "settings.autoConnectTitle": "Auto-Connect on Launch",
     "settings.autoConnectDesc": "Connect to the selected saved network when TetherDesk opens; skipped if the mesh daemon is already running",
+    "settings.bgServiceTitle": "Background mesh at boot (no login needed)",
+    "settings.bgServiceDesc": "Registers the mesh as a system service: auto-connects to the network selected above before anyone logs in (UAC admin approval required)",
+    "settings.bgServiceOn": "Background service running",
+    "settings.bgServiceOff": "Not enabled",
+    "settings.bgServiceEnabling": "Installing…",
+    "toast.bgServiceOn": "Background mesh enabled",
+    "toast.bgServiceOff": "Background mesh disabled",
     "settings.autoConnectEmpty": "No saved networks yet",
     "settings.autoUpdateTitle": "Auto-Check Updates",
     "settings.autoUpdateDesc": "Check GitHub Releases automatically on startup",
@@ -1561,6 +1575,11 @@ async function loadSettings() {
     if (autoConnectSelect && autoConnectSelection && autoConnectSelect.options.length > 0) {
       autoConnectSelect.value = autoConnectSelection;
     }
+    const bgToggle = document.getElementById("toggle-bg-service");
+    if (bgToggle) {
+      bgToggle.checked = Boolean(s.background_service_enabled);
+    }
+    refreshBackgroundServiceStatus();
     document.getElementById("sidebar-version").textContent = `v${s.version}`;
     document.getElementById("settings-version-chip").textContent = `v${s.version}`;
     applyI18n();
@@ -1650,6 +1669,42 @@ document.getElementById("auto-connect-network-select").addEventListener("change"
     showToast(t("toast.saved"));
   } catch (err) {
     showToast(String(err), true);
+  }
+});
+
+async function refreshBackgroundServiceStatus() {
+  const label = document.getElementById("bg-service-status");
+  if (!label || !invoke) return;
+  try {
+    const st = await invoke("get_background_service_status");
+    label.textContent = st.running
+      ? t("settings.bgServiceOn")
+      : st.installed
+        ? t("settings.bgServiceOff")
+        : t("settings.bgServiceOff");
+  } catch {
+    label.textContent = t("settings.bgServiceOff");
+  }
+}
+
+document.getElementById("toggle-bg-service").addEventListener("change", async (e) => {
+  const checked = e.target.checked;
+  const label = document.getElementById("bg-service-status");
+  if (checked) label.textContent = t("settings.bgServiceEnabling");
+  e.target.disabled = true;
+  try {
+    currentSettings = checked
+      ? await invoke("enable_background_service")
+      : await invoke("disable_background_service");
+    e.target.checked = Boolean(currentSettings.background_service_enabled);
+    await refreshBackgroundServiceStatus();
+    showToast(checked ? t("toast.bgServiceOn") : t("toast.bgServiceOff"));
+  } catch (err) {
+    e.target.checked = !checked;
+    await refreshBackgroundServiceStatus();
+    showToast(String(err), true);
+  } finally {
+    e.target.disabled = false;
   }
 });
 

@@ -1157,6 +1157,9 @@ struct AppSettings {
     /// Saved network to auto-connect on app launch (`None` = feature disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_connect_profile: Option<String>,
+    /// Whether the isolated background mesh *system service* is enabled.
+    #[serde(default)]
+    background_service_enabled: bool,
     version: String,
     releases_url: String,
 }
@@ -1208,6 +1211,7 @@ impl Default for AppSettings {
             autostart: false,
             theme: default_theme(),
             auto_connect_profile: None,
+            background_service_enabled: false,
             version: env!("CARGO_PKG_VERSION").to_string(),
             releases_url: GITHUB_RELEASES_URL.to_string(),
         }
@@ -1509,6 +1513,15 @@ async fn startup_auto_connect() -> Result<(), String> {
     let mut cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
     let target = cfg.switch_profile(&name).map_err(|e| e.to_string())?;
 
+    // If the isolated background SYSTEM service owns the mesh, don't start a
+    // competing user-mode daemon on the same TUN/RPC endpoints.
+    if let Ok(svc) = easytier::mesh_service_status(&cfg) {
+        if svc.running {
+            eprintln!("Startup auto-connect: background service already running; skipping user-mode daemon");
+            return Ok(());
+        }
+    }
+
     // Leave an already-running daemon untouched (e.g. tray-resident or CLI-started).
     let status = easytier::query_node_status_async(&cfg).await;
     if status.running {
@@ -1525,6 +1538,50 @@ async fn startup_auto_connect() -> Result<(), String> {
         target.network_name
     );
     Ok(())
+}
+
+/// Returns the isolated background mesh service status for the settings UI.
+#[tauri::command]
+fn get_background_service_status() -> Result<easytier::MeshServiceStatus, String> {
+    let cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
+    easytier::mesh_service_status(&cfg).map_err(|e| e.to_string())
+}
+
+/// Installs + starts the isolated background mesh service, wired to the
+/// network selected for auto-connect (falls back to the active network).
+/// Triggers a UAC prompt when the app is not elevated.
+#[tauri::command]
+async fn enable_background_service() -> Result<AppSettings, String> {
+    let mut cur = load_app_settings();
+    let cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
+    let target = cur
+        .auto_connect_profile
+        .clone()
+        .or_else(|| cfg.network.as_ref().map(|n| n.network_name.clone()))
+        .ok_or_else(|| "please create or save a network first".to_string())?;
+
+    let status = easytier::install_mesh_service(&cfg, &target)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !status.installed || !status.running {
+        return Err(format!("background service did not start: {}", status.detail));
+    }
+    cur.background_service_enabled = true;
+    save_app_settings(&cur)?;
+    Ok(cur)
+}
+
+/// Stops + uninstalls the isolated background mesh service (UAC prompt).
+#[tauri::command]
+async fn disable_background_service() -> Result<AppSettings, String> {
+    let mut cur = load_app_settings();
+    let cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
+    easytier::uninstall_mesh_service(&cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    cur.background_service_enabled = false;
+    save_app_settings(&cur)?;
+    Ok(cur)
 }
 
 fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
@@ -1948,11 +2005,27 @@ async fn remove_custom_forward(bind_addr: String, local_port: u16) -> Result<boo
 
 #[tauri::command]
 async fn switch_profile(network_name: String) -> Result<String, String> {
+    let settings = load_app_settings();
     let mut cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
     let target = cfg
         .switch_profile(&network_name)
         .map_err(|e| e.to_string())?;
     cfg.save().map_err(|e| e.to_string())?;
+
+    // When the background SYSTEM service owns the mesh, reconfigure + restart
+    // it instead of spawning a competing user-mode daemon.
+    if settings.background_service_enabled {
+        if let Ok(svc) = easytier::mesh_service_status(&cfg) {
+            if svc.installed {
+                easytier::install_mesh_service(&cfg, &target.network_name)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let _ = easytier::restore_saved_forwards(&cfg).await;
+                return Ok(format!("Switched background service to {}", target.network_name));
+            }
+        }
+    }
+
     let pid = easytier::start_mesh_daemon(&cfg, target.no_tun)
         .await
         .map_err(|e| e.to_string())?;
@@ -2300,6 +2373,9 @@ pub fn run() {
             get_settings,
             update_settings,
             set_auto_connect,
+            get_background_service_status,
+            enable_background_service,
+            disable_background_service,
             check_for_updates,
             perform_update,
             open_external_url,
