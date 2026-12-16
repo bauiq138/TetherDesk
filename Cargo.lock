@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "tether-cli"
-version = "0.3.4"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1717,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "tether-core"
-version = "0.3.4"
+version = "0.3.6"
 dependencies = [
  "argon2",
  "base64 0.22.1",
