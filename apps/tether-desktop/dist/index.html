@@ -158,7 +158,7 @@
             <span id="sidebar-status-text" data-i18n="status.offline">未连接</span>
           </div>
           <button class="ver-link" id="btn-sidebar-releases" title="GitHub Releases">
-            <span id="sidebar-version">v0.3.4</span>
+            <span id="sidebar-version">v0.3.6</span>
             <span class="arrow">↗</span>
           </button>
         </div>
@@ -571,6 +571,17 @@
             </div>
           </div>
 
+          <div class="setting-row hidden" id="boot-connect-row">
+            <div>
+              <div class="setting-label" data-i18n="settings.bootConnectTitle">登录前也保持连接</div>
+              <div class="muted small" data-i18n="settings.bootConnectDesc">开机后无需登录即自动联网，可用于无人值守远程控制（需管理员授权；远程控制还需 RustDesk 已安装服务）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-boot-connect" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
           <div class="divider"></div>
 
           <div class="setting-row">
@@ -590,7 +601,7 @@
             <div>
               <div class="setting-label">
                 <span data-i18n="settings.versionTitle">版本与更新</span>
-                <span class="ver-chip" id="settings-version-chip">v0.3.4</span>
+                <span class="ver-chip" id="settings-version-chip">v0.3.6</span>
               </div>
               <div class="muted small" id="update-status-text" data-i18n="settings.updateIdle">点击检查是否有新版本</div>
             </div>

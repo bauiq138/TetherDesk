@@ -3,6 +3,7 @@ use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -617,9 +618,36 @@ pub async fn reconcile_ip_collision(
     Ok(Some(new_ip))
 }
 
+/// Hook that stops a mesh daemon which is NOT tracked by `~/.tetherdesk/run/easytier.pid`
+/// (e.g. a Windows boot-time scheduled-task instance running as SYSTEM). It returns `true`
+/// when it stopped such a daemon. Installed by the desktop app; absent on other platforms.
+pub type ForeignDaemonStopHook = Box<dyn Fn(&TetherConfig) -> bool + Send + Sync>;
+
+static FOREIGN_DAEMON_STOP_HOOK: OnceLock<ForeignDaemonStopHook> = OnceLock::new();
+
+/// Installs the hook used by `stop_mesh_daemon` for daemons outside the pid file.
+pub fn set_foreign_daemon_stop_hook(hook: ForeignDaemonStopHook) {
+    let _ = FOREIGN_DAEMON_STOP_HOOK.set(hook);
+}
+
+/// Cheap liveness probe of the isolated RPC portal: a plain TCP connect, no CLI spawn.
+pub fn rpc_portal_reachable(cfg: &TetherConfig) -> bool {
+    let Ok(addr) = cfg.rpc_portal().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
+}
+
 /// Stops ONLY the TetherDesk-managed PID recorded in `~/.tetherdesk/run/easytier.pid`.
 pub fn stop_mesh_daemon(cfg: &TetherConfig) -> Result<bool> {
     cfg.validate_isolation()?;
+    // A daemon outside the pid file (boot-time scheduled task) must be ended first,
+    // otherwise every stop/start/reload flow would fail to rebind the isolated ports.
+    if let Some(hook) = FOREIGN_DAEMON_STOP_HOOK.get() {
+        if read_managed_pid(cfg).is_none() && rpc_portal_reachable(cfg) && hook(cfg) {
+            return Ok(true);
+        }
+    }
     let pid_path = pid_file_path(cfg);
     let Some(pid) = read_managed_pid(cfg) else {
         let _ = fs::remove_file(&pid_path);

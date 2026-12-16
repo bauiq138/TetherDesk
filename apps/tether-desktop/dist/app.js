@@ -144,6 +144,8 @@ const I18N = {
     "settings.autoConnectTitle": "启动时自动连接网络",
     "settings.autoConnectDesc": "打开 TetherDesk 后自动连接所选的已保存网络；若守护进程已在运行则不干预",
     "settings.autoConnectEmpty": "暂无已保存网络",
+    "settings.bootConnectTitle": "登录前也保持连接",
+    "settings.bootConnectDesc": "开机后无需登录即自动联网，可用于无人值守远程控制（需管理员授权；远程控制还需 RustDesk 已安装服务）",
     "settings.autoUpdateTitle": "自动检查更新",
     "settings.autoUpdateDesc": "启动时自动检测 GitHub Releases 新版本",
     "settings.versionTitle": "版本与更新",
@@ -179,6 +181,10 @@ const I18N = {
     "toast.autoConnectOn": "已开启启动自动连接",
     "toast.autoConnectOff": "已关闭启动自动连接",
     "toast.autoConnectNeedNet": "请先创建或保存一个网络",
+    "toast.bootConnectOn": "已开启登录前保持连接，下次开机起生效",
+    "toast.bootConnectOff": "已关闭登录前保持连接",
+    "toast.bootUacCancelled": "已取消管理员授权，设置未更改",
+    "toast.bootNeedAutoConnect": "请先开启“启动时自动连接网络”并选择网络",
     "toast.saved": "设置已保存",
     "toast.openingRd": "正在打开 RustDesk…",
     "toast.openingSsh": "正在打开终端…",
@@ -323,6 +329,8 @@ const I18N = {
     "settings.autoConnectTitle": "Auto-Connect on Launch",
     "settings.autoConnectDesc": "Connect to the selected saved network when TetherDesk opens; skipped if the mesh daemon is already running",
     "settings.autoConnectEmpty": "No saved networks yet",
+    "settings.bootConnectTitle": "Stay Connected Before Sign-In",
+    "settings.bootConnectDesc": "Connects from power-on without anyone signing in, for unattended remote control (needs administrator approval; RustDesk must be installed as a service)",
     "settings.autoUpdateTitle": "Auto-Check Updates",
     "settings.autoUpdateDesc": "Check GitHub Releases automatically on startup",
     "settings.versionTitle": "Version & Updates",
@@ -358,6 +366,10 @@ const I18N = {
     "toast.autoConnectOn": "Auto-connect on launch enabled",
     "toast.autoConnectOff": "Auto-connect on launch disabled",
     "toast.autoConnectNeedNet": "Create or save a network first",
+    "toast.bootConnectOn": "Pre sign-in connection enabled; takes effect from the next boot",
+    "toast.bootConnectOff": "Pre sign-in connection disabled",
+    "toast.bootUacCancelled": "Administrator approval was cancelled; nothing was changed",
+    "toast.bootNeedAutoConnect": "Turn on auto-connect on launch and pick a network first",
     "toast.saved": "Settings saved",
     "toast.openingRd": "Opening RustDesk…",
     "toast.openingSsh": "Opening Terminal…",
@@ -1561,6 +1573,7 @@ async function loadSettings() {
     if (autoConnectSelect && autoConnectSelection && autoConnectSelect.options.length > 0) {
       autoConnectSelect.value = autoConnectSelection;
     }
+    applyBootConnectUI(s);
     document.getElementById("sidebar-version").textContent = `v${s.version}`;
     document.getElementById("settings-version-chip").textContent = `v${s.version}`;
     applyI18n();
@@ -1630,10 +1643,41 @@ document.getElementById("toggle-auto-connect").addEventListener("change", async 
       networkName: checked ? name : null,
     });
     autoConnectSelection = (currentSettings && currentSettings.auto_connect_profile) || "";
+    applyBootConnectUI(currentSettings || {});
     showToast(checked ? t("toast.autoConnectOn") : t("toast.autoConnectOff"));
   } catch (err) {
     e.target.checked = !checked;
-    showToast(String(err), true);
+    showToast(bootConnectErrorText(err), true);
+  }
+});
+
+function applyBootConnectUI(s) {
+  const row = document.getElementById("boot-connect-row");
+  const toggle = document.getElementById("toggle-boot-connect");
+  if (!row || !toggle) return;
+  row.classList.toggle("hidden", !s.boot_connect_available);
+  toggle.checked = Boolean(s.boot_connect);
+}
+
+// The backend reports declined administrator prompts with a stable code.
+function bootConnectErrorText(err) {
+  return String(err) === "BOOT_TASK_UAC_CANCELLED" ? t("toast.bootUacCancelled") : String(err);
+}
+
+document.getElementById("toggle-boot-connect").addEventListener("change", async (e) => {
+  const checked = e.target.checked;
+  if (checked && !(currentSettings && currentSettings.auto_connect_profile)) {
+    e.target.checked = false;
+    showToast(t("toast.bootNeedAutoConnect"), true);
+    return;
+  }
+  try {
+    currentSettings = await invoke("set_boot_connect", { enabled: checked });
+    applyBootConnectUI(currentSettings);
+    showToast(checked ? t("toast.bootConnectOn") : t("toast.bootConnectOff"));
+  } catch (err) {
+    e.target.checked = !checked;
+    showToast(bootConnectErrorText(err), true);
   }
 });
 
@@ -1649,7 +1693,7 @@ document.getElementById("auto-connect-network-select").addEventListener("change"
     autoConnectSelection = (currentSettings && currentSettings.auto_connect_profile) || "";
     showToast(t("toast.saved"));
   } catch (err) {
-    showToast(String(err), true);
+    showToast(bootConnectErrorText(err), true);
   }
 });
 

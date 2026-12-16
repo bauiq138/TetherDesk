@@ -28,6 +28,8 @@ use tether_core::rustdesk::{self, RUSTDESK_DIRECT_PORT};
 use tether_core::ssh::{self, SshHostEntry};
 use tether_core::token::{self, TokenMode, TokenPayload, DEFAULT_ASSIST_TTL_SECS};
 
+mod boot_task;
+
 struct ActiveAssist {
     guard: AssistSessionGuard,
     role: String,
@@ -213,6 +215,11 @@ async fn get_overview(
 ) -> Result<OverviewPayload, String> {
     let cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
     let node = easytier::query_node_status_async(&cfg).await;
+
+    // Keep the boot-time config file in step with the target network's saved settings.
+    if let Some(settings) = read_settings_file().filter(|s| s.boot_connect) {
+        boot_task::refresh_config(&cfg, &settings);
+    }
 
     let saved_forwards = cfg
         .network
@@ -1157,6 +1164,16 @@ struct AppSettings {
     /// Saved network to auto-connect on app launch (`None` = feature disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_connect_profile: Option<String>,
+    /// Windows: also keep the network up from power-on, before any user signs in
+    /// (boot-time scheduled task running the mesh daemon as SYSTEM).
+    #[serde(default)]
+    boot_connect: bool,
+    /// Action line of the boot task as last registered; changes force a re-register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_task_action: Option<String>,
+    /// True on Windows, where the boot-time task is available.
+    #[serde(default)]
+    boot_connect_available: bool,
     version: String,
     releases_url: String,
 }
@@ -1208,6 +1225,9 @@ impl Default for AppSettings {
             autostart: false,
             theme: default_theme(),
             auto_connect_profile: None,
+            boot_connect: false,
+            boot_task_action: None,
+            boot_connect_available: cfg!(windows),
             version: env!("CARGO_PKG_VERSION").to_string(),
             releases_url: GITHUB_RELEASES_URL.to_string(),
         }
@@ -1421,7 +1441,30 @@ fn load_app_settings() -> AppSettings {
     if !is_valid_theme(&settings.theme) {
         settings.theme = default_theme();
     }
+    settings.boot_connect_available = cfg!(windows);
+    if !settings.boot_connect_available {
+        settings.boot_connect = false;
+    }
     settings
+}
+
+/// Settings exactly as stored, without the OS probes in `load_app_settings`.
+/// Cheap enough for the periodic overview poll.
+fn read_settings_file() -> Option<AppSettings> {
+    let raw = std::fs::read_to_string(settings_file_path().ok()?).ok()?;
+    serde_json::from_str::<AppSettings>(&raw).ok()
+}
+
+/// Runs a boot-task operation off the async worker threads; it may block while the
+/// user answers a Windows administrator (UAC) prompt.
+async fn boot_task_blocking<F, T>(job: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn save_app_settings(settings: &AppSettings) -> Result<(), String> {
@@ -1465,7 +1508,7 @@ fn update_settings(req: UpdateSettingsReq) -> Result<AppSettings, String> {
 /// Enables/disables "auto-connect on launch": `Some(network_name)` selects the
 /// saved network to connect automatically when TetherDesk opens; `None` disables.
 #[tauri::command]
-fn set_auto_connect(network_name: Option<String>) -> Result<AppSettings, String> {
+async fn set_auto_connect(network_name: Option<String>) -> Result<AppSettings, String> {
     let mut cur = load_app_settings();
     let trimmed = network_name
         .as_deref()
@@ -1486,7 +1529,59 @@ fn set_auto_connect(network_name: Option<String>) -> Result<AppSettings, String>
         }
         cur.auto_connect_profile = Some(name.to_string());
     } else {
+        // The boot-time task depends on the auto-connect target, so it goes away with it.
+        if cur.boot_connect {
+            let cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
+            let was_registered = cur.boot_task_action.is_some();
+            boot_task_blocking(move || {
+                boot_task::remove(&cfg, was_registered)
+            })
+            .await?;
+            cur.boot_connect = false;
+            cur.boot_task_action = None;
+        }
         cur.auto_connect_profile = None;
+    }
+    // A different target network may need a different boot task (e.g. TUN mode).
+    if cur.boot_connect {
+        let cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
+        easytier::ensure_binaries(&cfg).await.map_err(|e| e.to_string())?;
+        let snapshot = cur.clone();
+        let key =
+            boot_task_blocking(move || boot_task::ensure_registered(&cfg, &snapshot)).await?;
+        cur.boot_task_action = Some(key);
+    }
+    save_app_settings(&cur)?;
+    Ok(cur)
+}
+
+/// Windows: turns the boot-time task on or off. Enabling asks for administrator
+/// rights once (UAC) so Task Scheduler can run the mesh daemon before sign-in.
+#[tauri::command]
+async fn set_boot_connect(enabled: bool) -> Result<AppSettings, String> {
+    let mut cur = load_app_settings();
+    if !cur.boot_connect_available {
+        return Err("the startup task is only available on Windows".into());
+    }
+    let cfg = TetherConfig::load_or_default().map_err(|e| e.to_string())?;
+    if enabled {
+        if cur.auto_connect_profile.is_none() {
+            return Err(boot_task::ERR_NEED_AUTO_CONNECT.into());
+        }
+        easytier::ensure_binaries(&cfg).await.map_err(|e| e.to_string())?;
+        let snapshot = cur.clone();
+        let key =
+            boot_task_blocking(move || boot_task::ensure_registered(&cfg, &snapshot)).await?;
+        cur.boot_connect = true;
+        cur.boot_task_action = Some(key);
+    } else {
+        let was_registered = cur.boot_task_action.is_some();
+        boot_task_blocking(move || {
+                boot_task::remove(&cfg, was_registered)
+            })
+            .await?;
+        cur.boot_connect = false;
+        cur.boot_task_action = None;
     }
     save_app_settings(&cur)?;
     Ok(cur)
@@ -1498,7 +1593,36 @@ fn set_auto_connect(network_name: Option<String>) -> Result<AppSettings, String>
 /// including port-forward restore). Never interrupts a running daemon.
 async fn startup_auto_connect() -> Result<(), String> {
     let settings = load_app_settings();
-    let Some(raw_name) = settings.auto_connect_profile else {
+    let outcome = connect_on_launch(&settings).await;
+    sync_boot_task(&settings).await;
+    outcome
+}
+
+/// Keeps the boot-time task aligned with the saved settings: its config file always
+/// follows the target network, and the task is re-registered only when its launch
+/// line changed (which asks for administrator rights once).
+async fn sync_boot_task(settings: &AppSettings) {
+    if !settings.boot_connect {
+        return;
+    }
+    let Ok(cfg) = TetherConfig::load_or_default() else {
+        return;
+    };
+    let snapshot = settings.clone();
+    let key = match boot_task_blocking(move || boot_task::ensure_registered(&cfg, &snapshot)).await
+    {
+        Ok(key) => key,
+        Err(_) => return,
+    };
+    if settings.boot_task_action.as_deref() != Some(key.as_str()) {
+        let mut updated = settings.clone();
+        updated.boot_task_action = Some(key);
+        let _ = save_app_settings(&updated);
+    }
+}
+
+async fn connect_on_launch(settings: &AppSettings) -> Result<(), String> {
+    let Some(raw_name) = settings.auto_connect_profile.clone() else {
         return Ok(());
     };
     let name = raw_name.trim().to_string();
@@ -1512,6 +1636,11 @@ async fn startup_auto_connect() -> Result<(), String> {
     // Leave an already-running daemon untouched (e.g. tray-resident or CLI-started).
     let status = easytier::query_node_status_async(&cfg).await;
     if status.running {
+        // A daemon outside our pid file is the boot-time task's instance. It has no
+        // port-forwards yet because those are applied at runtime, so restore them.
+        if easytier::read_managed_pid(&cfg).is_none() {
+            let _ = easytier::restore_saved_forwards(&cfg).await;
+        }
         return Ok(());
     }
 
@@ -1970,6 +2099,22 @@ async fn delete_profile(network_name: String) -> Result<bool, String> {
         .unwrap_or(false);
     let removed = cfg.delete_profile(&network_name);
     if removed {
+        // The deleted network may be the auto-connect (and boot-time) target.
+        let mut settings = load_app_settings();
+        if settings.auto_connect_profile.as_deref() == Some(network_name.as_str()) {
+            if settings.boot_connect {
+                let cfg_for_task = cfg.clone();
+                let was_registered = settings.boot_task_action.is_some();
+                boot_task_blocking(move || {
+                    boot_task::remove(&cfg_for_task, was_registered)
+                })
+                .await?;
+                settings.boot_connect = false;
+                settings.boot_task_action = None;
+            }
+            settings.auto_connect_profile = None;
+            save_app_settings(&settings).map_err(|e| e.to_string())?;
+        }
         cfg.save().map_err(|e| e.to_string())?;
         if was_active {
             let _ = easytier::stop_mesh_daemon(&cfg);
@@ -2213,6 +2358,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 pub fn run() {
+    // Lets every stop/switch/reload flow also end a boot-time (SYSTEM) mesh daemon.
+    boot_task::install_stop_hook();
     let initial_deeplink = std::env::args()
         .skip(1)
         .find(|a| a.starts_with("tether://"));
@@ -2300,6 +2447,7 @@ pub fn run() {
             get_settings,
             update_settings,
             set_auto_connect,
+            set_boot_connect,
             check_for_updates,
             perform_update,
             open_external_url,
